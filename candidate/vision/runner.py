@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -260,6 +261,10 @@ def run_pipeline(
     out_path.mkdir(parents=True, exist_ok=True)
     tracks_path = out_path / "tracks.jsonl"
     annotated_path = out_path / "annotated.mp4"
+    same_video_target = bool(
+        write_video and video_path and Path(video_path).resolve() == annotated_path.resolve()
+    )
+    video_write_path = (out_path / ".annotated_tmp.mp4") if same_video_target else annotated_path
 
     if video_path:
         frame_iter, source_fps = _iter_video_frames(Path(video_path), max_frames)
@@ -285,11 +290,13 @@ def run_pipeline(
                 if writer is None:
                     vh, vw = vis.shape[:2]
                     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-                    writer = cv2.VideoWriter(str(annotated_path), fourcc, source_fps, (vw, vh))
+                    writer = cv2.VideoWriter(str(video_write_path), fourcc, source_fps, (vw, vh))
                 writer.write(vis)
 
     if writer is not None:
         writer.release()
+    if same_video_target and video_write_path.exists():
+        os.replace(video_write_path, annotated_path)
 
     avg_ms = float(np.mean(latencies_ms)) if latencies_ms else 0.0
     p95_ms = float(np.percentile(latencies_ms, 95)) if latencies_ms else 0.0
