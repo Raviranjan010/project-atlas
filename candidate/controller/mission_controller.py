@@ -35,3 +35,4 @@ def run_mission(client: AtlasClient) -> None:
 if __name__ == "__main__":
     atlas = AtlasClient()
     run_mission(atlas)
+    
