@@ -346,8 +346,21 @@ class SegmenterTracker:
                 py = int(round(by * h_w))
                 pw = max(6, int(round(bw * w_w)))
                 ph = max(6, int(round(bh * h_w)))
-                if self._status in ("LOST", "REACQUIRING") or self._prev_centroid is None:
-                    expected_center = (px + 0.5 * pw, py + 0.5 * ph)
+                vlm_area = float(pw * ph)
+                cur_ref_area = self._appearance.ref_area_px
+                vlm_center = (px + 0.5 * pw, py + 0.5 * ph)
+                reanchor_stronger_target = (
+                    self._prev_centroid is not None
+                    and math.hypot(vlm_center[0] - self._prev_centroid[0], vlm_center[1] - self._prev_centroid[1])
+                    > max(80.0, 1.5 * max(pw, ph))
+                    and cur_ref_area > 0
+                    and vlm_area >= 2.2 * cur_ref_area
+                )
+                if reanchor_stronger_target:
+                    self._appearance.ref_area_px = 0.0
+                    self._appearance.fit_from_bbox(fit_frame, (fx, fy, f_w, f_h))
+                if self._status in ("LOST", "REACQUIRING") or self._prev_centroid is None or reanchor_stronger_target:
+                    expected_center = vlm_center
                     pad_x = max(45, int(1.0 * pw))
                     pad_y = max(45, int(1.0 * ph))
                     search_roi = (

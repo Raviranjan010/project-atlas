@@ -143,6 +143,12 @@ def _parse_prompt_cues(prompt: str) -> Tuple[Optional[str], Optional[str]]:
             color_hint = norm_color
             break
 
+    if color_hint is None:
+        for token in ("person", "face", "human", "head", "speaker", "candidate", "me", "self"):
+            if re.search(rf"\b{re.escape(token)}\b", lower):
+                color_hint = "person"
+                break
+
     spatial_hint = None
     for region in ("left", "right", "top", "upper", "bottom", "lower", "center", "middle"):
         if re.search(rf"\b{region}\b", lower):
@@ -184,11 +190,26 @@ def _color_likelihood_mask(frame_bgr: np.ndarray, color_hint: Optional[str]) -> 
         diff_l = np.abs(lab[:, :, 0].astype(np.float32) - med_l) > 18.0
         return ((low_sat & diff_l).astype(np.uint8)) * 255
 
-    # Generic saliency fallback: Lab distance from global frame median color
+    if color_hint == "person":
+        # YCrCb skin-tone cue for reliable offline person/face grounding on live webcams
+        ycrcb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2YCrCb)
+        return cv2.inRange(ycrcb, np.array([55, 133, 77]), np.array([255, 173, 127]))
+
+    # Generic saliency fallback: Lab distance from frame-border background median
     lab = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
-    med = np.median(lab.reshape(-1, 3), axis=0)
+    h_img, w_img = lab.shape[:2]
+    b = max(8, min(h_img, w_img) // 16)
+    border = np.concatenate(
+        [
+            lab[:b, :, :].reshape(-1, 3),
+            lab[:, :b, :].reshape(-1, 3),
+            lab[:, -b:, :].reshape(-1, 3),
+        ],
+        axis=0,
+    )
+    med = np.median(border, axis=0)
     dist = np.linalg.norm(lab - med, axis=2)
-    return ((dist > 28.0).astype(np.uint8)) * 255
+    return ((dist > 30.0).astype(np.uint8)) * 255
 
 
 class VisionGrounder:
@@ -406,13 +427,14 @@ class VisionGrounder:
 
         num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(cleaned, connectivity=8)
         h, w = frame_bgr.shape[:2]
-        min_area = max(30, int(0.0008 * w * h))
+        min_area = max(300, int(0.0012 * w * h))
+        max_area = int(0.60 * w * h)
 
         best_idx = -1
         best_score = -1.0
         for idx in range(1, num_labels):
             area = int(stats[idx, cv2.CC_STAT_AREA])
-            if area < min_area:
+            if area < min_area or area > max_area:
                 continue
             cx_norm = float(centroids[idx][0]) / w
             cy_norm = float(centroids[idx][1]) / h

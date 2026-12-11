@@ -250,13 +250,20 @@ def _has_cv2_gui() -> bool:
 class _LivePreviewWindow:
     """Live preview window using OpenCV HighGUI if available, else built-in tkinter."""
 
-    def __init__(self, title: str = "Level 3 — Live Camera Preview (Press Q or Esc to stop)") -> None:
+    def __init__(
+        self,
+        initial_prompt: str = "",
+        title: str = "Level 3 — Live Camera Preview (Press Q or Esc to stop)",
+    ) -> None:
         self.title = title
+        self.current_prompt = initial_prompt
+        self.reset_requested = False
         self._closed = False
         self._use_cv2 = _has_cv2_gui()
         self._tk_root: Any = None
         self._tk_label: Any = None
         self._tk_photo: Any = None
+        self._tk_entry: Any = None
 
         if not self._use_cv2:
             import tkinter as tk
@@ -266,17 +273,93 @@ class _LivePreviewWindow:
             root.title(self.title)
             root.configure(bg="#121218")
             label = tk.Label(root, bg="#121218")
-            label.pack()
+            label.pack(padx=6, pady=(6, 4))
+
+            bar = tk.Frame(root, bg="#1b1c24")
+            bar.pack(fill="x", padx=6, pady=(0, 6))
+
+            tk.Label(
+                bar,
+                text="Prompt:",
+                fg="#d8dce8",
+                bg="#1b1c24",
+                font=("Segoe UI", 9, "bold"),
+            ).pack(side="left", padx=(6, 4), pady=6)
+
+            prompt_var = tk.StringVar(value=initial_prompt)
+            entry = tk.Entry(
+                bar,
+                textvariable=prompt_var,
+                width=32,
+                bg="#262834",
+                fg="#ffffff",
+                insertbackground="#ffffff",
+                relief="flat",
+                font=("Segoe UI", 10),
+            )
+            entry.pack(side="left", padx=4, pady=6)
+
+            def _apply_prompt(_event: Any = None) -> None:
+                val = prompt_var.get().strip()
+                if val:
+                    self.current_prompt = val
+                    self.reset_requested = True
+                root.focus_set()
+
+            def _reset_track(_event: Any = None) -> None:
+                self.reset_requested = True
 
             def _on_close(_event: Any = None) -> None:
                 self._closed = True
 
+            tk.Button(
+                bar,
+                text="Apply",
+                command=_apply_prompt,
+                bg="#2b6cb0",
+                fg="#ffffff",
+                relief="flat",
+                padx=10,
+                font=("Segoe UI", 9, "bold"),
+            ).pack(side="left", padx=4, pady=6)
+
+            tk.Button(
+                bar,
+                text="Re-acquire (R)",
+                command=_reset_track,
+                bg="#2f855a",
+                fg="#ffffff",
+                relief="flat",
+                padx=10,
+                font=("Segoe UI", 9, "bold"),
+            ).pack(side="left", padx=4, pady=6)
+
+            tk.Button(
+                bar,
+                text="Quit (Q)",
+                command=_on_close,
+                bg="#c53030",
+                fg="#ffffff",
+                relief="flat",
+                padx=10,
+                font=("Segoe UI", 9, "bold"),
+            ).pack(side="right", padx=6, pady=6)
+
+            def _on_key(event: Any) -> None:
+                if root.focus_get() == entry:
+                    return
+                if event.keysym in ("q", "Q", "Escape"):
+                    _on_close()
+                elif event.keysym in ("r", "R"):
+                    _reset_track()
+
+            entry.bind("<Return>", _apply_prompt)
             root.protocol("WM_DELETE_WINDOW", _on_close)
-            root.bind("<KeyPress-q>", _on_close)
-            root.bind("<KeyPress-Q>", _on_close)
             root.bind("<Escape>", _on_close)
+            root.bind("<KeyPress>", _on_key)
             self._tk_root = root
             self._tk_label = label
+            self._tk_entry = entry
 
     def show(self, frame_bgr: np.ndarray) -> bool:
         if self._closed:
@@ -350,14 +433,19 @@ def run_pipeline(
 
     pipeline = VisionPipeline(mode=mode, mock_latency_ms=mock_latency_ms)
     writer: Optional[cv2.VideoWriter] = None
-    preview_win = _LivePreviewWindow() if preview else None
+    preview_win = _LivePreviewWindow(initial_prompt=prompt) if preview else None
     latencies_ms: List[float] = []
     status_counts: Dict[str, int] = {}
 
     try:
         with tracks_path.open("w", encoding="utf-8") as jsonl_file:
             for frame_bgr, ts_ms in frame_iter:
-                res = pipeline.process_frame(frame_bgr, ts_ms, prompt)
+                active_prompt = preview_win.current_prompt if preview_win is not None else prompt
+                if preview_win is not None and preview_win.reset_requested:
+                    pipeline.tracker.reset()
+                    preview_win.reset_requested = False
+
+                res = pipeline.process_frame(frame_bgr, ts_ms, active_prompt)
                 latencies_ms.append(float(res["proc_ms"]))
                 status_counts[res["status"]] = status_counts.get(res["status"], 0) + 1
 
@@ -365,7 +453,7 @@ def run_pipeline(
                 jsonl_file.write(json.dumps(record) + "\n")
 
                 if write_video or preview_win is not None:
-                    vis = render_annotated_frame(res, prompt)
+                    vis = render_annotated_frame(res, active_prompt)
                     if write_video:
                         if writer is None:
                             vh, vw = vis.shape[:2]
