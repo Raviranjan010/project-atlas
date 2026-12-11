@@ -27,6 +27,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from candidate.vision.grounder import VisionGrounder
 from candidate.vision.runner import TRACK_SCHEMA_KEYS, VisionPipeline, process_frame
 from candidate.vision.segmenter_tracker import clean_binary_mask, extract_mask_geometry
 
@@ -284,6 +285,30 @@ def test_teleport_rejection() -> Dict[str, object]:
     return {"rejected_status": r1["status"], "rejected_area_px": r1["area_px"]}
 
 
+def test_nonblocking_unreachable_api() -> Dict[str, object]:
+    """Verify slow/unreachable VLM endpoint in api mode never blocks the frame loop."""
+    pipeline = VisionPipeline(mode="api", wait_initial_grounding=False)
+    pipeline.grounder = VisionGrounder(
+        mode="api",
+        api_url="http://127.0.0.1:1/v1/chat/completions",
+        api_key="dummy-test-key",
+        model="test-model",
+        timeout_s=0.4,
+    )
+    frame, _ = _render_synthetic_scene_frame(0)
+    latencies_ms: List[float] = []
+    last_res = None
+    for idx in range(10):
+        t0 = time.perf_counter()
+        last_res = pipeline.process_frame(frame, idx * 33.33, "the red energy module")
+        latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+
+    avg_ms = float(np.mean(latencies_ms))
+    assert avg_ms < 25.0, f"Frame loop blocked by unreachable API: avg={avg_ms:.2f}ms"
+    assert last_res is not None and last_res["status"] == "LOST" and last_res["area_px"] == 0
+    return {"avg_latency_ms": round(avg_ms, 3), "status": last_res["status"]}
+
+
 def run_cpu_fps_benchmark(num_frames: int = 180) -> Dict[str, float]:
     """Benchmark sustained CPU FPS and latency across 640x480 frames with async mock grounding."""
     pipeline = VisionPipeline(mode="mock", mock_latency_ms=25.0)
@@ -319,6 +344,7 @@ def main() -> int:
         "end_to_end_video_cli": test_end_to_end_video_and_cli(),
         "live_dir_and_api": test_live_directory_and_functional_api(),
         "teleport_rejection": test_teleport_rejection(),
+        "nonblocking_unreachable_api": test_nonblocking_unreachable_api(),
         "cpu_fps_benchmark": run_cpu_fps_benchmark(180),
     }
     print(json.dumps(results, indent=2))

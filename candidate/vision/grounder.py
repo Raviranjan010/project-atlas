@@ -288,7 +288,7 @@ class VisionGrounder:
 
     def _run_worker(self, frame_bgr: np.ndarray, timestamp_ms: float, prompt: str) -> None:
         try:
-            if self.mode == "api" and self.api_url and self.api_key:
+            if self.mode == "api" and self.api_url:
                 result = self._call_live_api(frame_bgr, timestamp_ms, prompt)
             else:
                 result = self._run_mock_grounder(frame_bgr, timestamp_ms, prompt)
@@ -321,7 +321,9 @@ class VisionGrounder:
             url = self.api_url
             if "{model}" in url:
                 url = url.replace("{model}", self.model)
-            headers = {"Content-Type": "application/json", "x-goog-api-key": self.api_key}
+            headers = {"Content-Type": "application/json"}
+            if self.api_key:
+                headers["x-goog-api-key"] = self.api_key
             payload = {
                 "contents": [
                     {
@@ -338,10 +340,9 @@ class VisionGrounder:
             data = resp.json()
             text = data["candidates"][0]["content"]["parts"][0]["text"]
         else:
-            headers = {
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.api_key}",
-            }
+            headers = {"Content-Type": "application/json"}
+            if self.api_key:
+                headers["Authorization"] = f"Bearer {self.api_key}"
             payload = {
                 "model": self.model,
                 "temperature": 0.0,
