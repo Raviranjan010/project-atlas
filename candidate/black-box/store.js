@@ -1,17 +1,12 @@
 /**
  * PROJECT ATLAS — Persistent Engineering Black Box Store (Level 2)
  *
- * File-backed persistent shift handover store (`handover.json`) that separates
- * verified facts from outdated/contradicted claims with exact citations.
+ * Dual-environment (Node.js + Browser Dashboard) persistent shift handover store
+ * backed by `handover.json` and `handover.md`. Uses dynamic `node:*` imports
+ * only when running in Node.js so the Vite browser dashboard loads cleanly.
  */
 
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const HANDOVER_JSON_PATH = path.join(__dirname, 'handover.json');
-const HANDOVER_MD_PATH = path.join(__dirname, 'handover.md');
+const isNode = typeof process !== 'undefined' && Boolean(process.versions?.node);
 
 export const BLACK_BOX_STATUS = {
   implemented: true,
@@ -20,23 +15,74 @@ export const BLACK_BOX_STATUS = {
   message: 'Persistent Level 2 Black Box shift handover is active.',
 };
 
-function readStore() {
-  if (!fs.existsSync(HANDOVER_JSON_PATH)) {
-    return {
-      schemaVersion: '1.0.0',
-      verifiedFacts: [],
-      outdatedOrContradictedClaims: [],
-      workcellChanges: [],
-      keyFiles: [],
-      nextActions: [],
-      customEntries: [],
-    };
-  }
-  return JSON.parse(fs.readFileSync(HANDOVER_JSON_PATH, 'utf8'));
+async function getNodeContext() {
+  if (!isNode) return null;
+  const load = (spec) => import(/* @vite-ignore */ spec);
+  const [{ default: fs }, { default: path }, { fileURLToPath }] = await Promise.all([
+    load(['node', 'fs'].join(':')),
+    load(['node', 'path'].join(':')),
+    load(['node', 'url'].join(':')),
+  ]);
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  return {
+    fs,
+    jsonPath: path.join(dir, 'handover.json'),
+    mdPath: path.join(dir, 'handover.md'),
+  };
 }
 
-function writeStore(data) {
-  fs.writeFileSync(HANDOVER_JSON_PATH, JSON.stringify(data, null, 2) + '\n', 'utf8');
+function emptyStore() {
+  return {
+    schemaVersion: '1.0.0',
+    verifiedFacts: [],
+    outdatedOrContradictedClaims: [],
+    workcellChanges: [],
+    keyFiles: [],
+    nextActions: [],
+    customEntries: [],
+  };
+}
+
+async function readStore() {
+  const nodeCtx = await getNodeContext();
+  if (nodeCtx) {
+    if (!nodeCtx.fs.existsSync(nodeCtx.jsonPath)) return emptyStore();
+    return JSON.parse(nodeCtx.fs.readFileSync(nodeCtx.jsonPath, 'utf8'));
+  }
+
+  // Browser fallback: read handover.json relative to store.js, then /api/black-box custom entries
+  let base = emptyStore();
+  try {
+    const res = await fetch(new URL('./handover.json', import.meta.url).href);
+    if (res.ok) base = await res.json();
+  } catch {
+    // ignore fetch error
+  }
+  try {
+    const apiRes = await fetch('/api/black-box');
+    if (apiRes.ok) {
+      const apiJson = await apiRes.json();
+      if (apiJson.ok && Array.isArray(apiJson.data?.customEntries)) {
+        base.customEntries = apiJson.data.customEntries;
+      }
+    }
+  } catch {
+    // ignore fetch error
+  }
+  return base;
+}
+
+async function writeStore(data) {
+  const nodeCtx = await getNodeContext();
+  if (nodeCtx) {
+    nodeCtx.fs.writeFileSync(nodeCtx.jsonPath, JSON.stringify(data, null, 2) + '\n', 'utf8');
+    return;
+  }
+  await fetch('/api/black-box', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
 }
 
 function toUnifiedEntries(data) {
@@ -61,7 +107,7 @@ export async function saveEntry(entry) {
   if (!entry || typeof entry !== 'object') {
     return { ok: false, implemented: true, message: 'Entry must be a non-null object.' };
   }
-  const data = readStore();
+  const data = await readStore();
   const stamped = {
     id: entry.id || `CUSTOM-${(data.customEntries?.length || 0) + 1}`,
     savedAt: new Date().toISOString(),
@@ -78,7 +124,7 @@ export async function saveEntry(entry) {
     data.customEntries.push(stamped);
   }
   data.updatedAt = new Date().toISOString();
-  writeStore(data);
+  await writeStore(data);
   return { ok: true, implemented: true, entry: stamped };
 }
 
@@ -86,7 +132,7 @@ export async function saveEntry(entry) {
  * List all stored engineering context entries.
  */
 export async function listEntries() {
-  const data = readStore();
+  const data = await readStore();
   const entries = toUnifiedEntries(data);
   return {
     ok: true,
@@ -101,7 +147,7 @@ export async function listEntries() {
  * @param {{ keyword?: string, kind?: string, citation?: string }} [query]
  */
 export async function queryEntries(query = {}) {
-  const data = readStore();
+  const data = await readStore();
   const all = toUnifiedEntries(data);
   const kw = typeof query.keyword === 'string' ? query.keyword.trim().toLowerCase() : '';
   const kind = typeof query.kind === 'string' ? query.kind.trim().toLowerCase() : '';
@@ -132,8 +178,21 @@ export async function queryEntries(query = {}) {
  * Generate a complete shift-handover bundle for a fresh engineering or AI session.
  */
 export async function exportHandover() {
-  const data = readStore();
-  const markdown = fs.existsSync(HANDOVER_MD_PATH) ? fs.readFileSync(HANDOVER_MD_PATH, 'utf8') : '';
+  const data = await readStore();
+  const nodeCtx = await getNodeContext();
+  let markdown = '';
+  if (nodeCtx) {
+    markdown = nodeCtx.fs.existsSync(nodeCtx.mdPath)
+      ? nodeCtx.fs.readFileSync(nodeCtx.mdPath, 'utf8')
+      : '';
+  } else {
+    try {
+      const res = await fetch(new URL('./handover.md', import.meta.url).href);
+      if (res.ok) markdown = await res.text();
+    } catch {
+      // ignore fetch error
+    }
+  }
   return {
     ok: true,
     implemented: true,
