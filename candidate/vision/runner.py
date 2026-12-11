@@ -242,6 +242,82 @@ def _iter_live_frames(
     return _stream_gen(), float(fps)
 
 
+def _has_cv2_gui() -> bool:
+    info = cv2.getBuildInformation()
+    return any(tok in info for tok in ("Win32 UI:                    YES", "GTK+:                        YES", "QT:                          YES"))
+
+
+class _LivePreviewWindow:
+    """Live preview window using OpenCV HighGUI if available, else built-in tkinter."""
+
+    def __init__(self, title: str = "Level 3 — Live Camera Preview (Press Q or Esc to stop)") -> None:
+        self.title = title
+        self._closed = False
+        self._use_cv2 = _has_cv2_gui()
+        self._tk_root: Any = None
+        self._tk_label: Any = None
+        self._tk_photo: Any = None
+
+        if not self._use_cv2:
+            import tkinter as tk
+
+            self._tk = tk
+            root = tk.Tk()
+            root.title(self.title)
+            root.configure(bg="#121218")
+            label = tk.Label(root, bg="#121218")
+            label.pack()
+
+            def _on_close(_event: Any = None) -> None:
+                self._closed = True
+
+            root.protocol("WM_DELETE_WINDOW", _on_close)
+            root.bind("<KeyPress-q>", _on_close)
+            root.bind("<KeyPress-Q>", _on_close)
+            root.bind("<Escape>", _on_close)
+            self._tk_root = root
+            self._tk_label = label
+
+    def show(self, frame_bgr: np.ndarray) -> bool:
+        if self._closed:
+            return False
+        if self._use_cv2:
+            cv2.imshow(self.title, frame_bgr)
+            key = cv2.waitKey(1) & 0xFF
+            if key in (ord("q"), ord("Q"), 27):
+                self._closed = True
+                return False
+            return True
+
+        rgb = np.ascontiguousarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
+        h, w = rgb.shape[:2]
+        ppm = f"P6\n{w} {h}\n255\n".encode("ascii") + rgb.tobytes()
+        photo = self._tk.PhotoImage(data=ppm, format="PPM")
+        self._tk_photo = photo
+        self._tk_label.configure(image=photo)
+        try:
+            self._tk_root.update_idletasks()
+            self._tk_root.update()
+        except self._tk.TclError:
+            self._closed = True
+            return False
+        return not self._closed
+
+    def close(self) -> None:
+        self._closed = True
+        if self._use_cv2:
+            try:
+                cv2.destroyWindow(self.title)
+            except cv2.error:
+                pass
+        elif self._tk_root is not None:
+            try:
+                self._tk_root.destroy()
+            except Exception:
+                pass
+            self._tk_root = None
+
+
 def run_pipeline(
     prompt: str,
     video_path: Optional[str] = None,
@@ -251,6 +327,7 @@ def run_pipeline(
     fps: float = 30.0,
     max_frames: Optional[int] = None,
     write_video: bool = True,
+    preview: bool = False,
     mock_latency_ms: float = 20.0,
 ) -> Dict[str, Any]:
     """Run the Level 3 vision pipeline end-to-end on a video file or live stream."""
@@ -273,28 +350,36 @@ def run_pipeline(
 
     pipeline = VisionPipeline(mode=mode, mock_latency_ms=mock_latency_ms)
     writer: Optional[cv2.VideoWriter] = None
+    preview_win = _LivePreviewWindow() if preview else None
     latencies_ms: List[float] = []
     status_counts: Dict[str, int] = {}
 
-    with tracks_path.open("w", encoding="utf-8") as jsonl_file:
-        for frame_bgr, ts_ms in frame_iter:
-            res = pipeline.process_frame(frame_bgr, ts_ms, prompt)
-            latencies_ms.append(float(res["proc_ms"]))
-            status_counts[res["status"]] = status_counts.get(res["status"], 0) + 1
+    try:
+        with tracks_path.open("w", encoding="utf-8") as jsonl_file:
+            for frame_bgr, ts_ms in frame_iter:
+                res = pipeline.process_frame(frame_bgr, ts_ms, prompt)
+                latencies_ms.append(float(res["proc_ms"]))
+                status_counts[res["status"]] = status_counts.get(res["status"], 0) + 1
 
-            record = {k: res[k] for k in TRACK_SCHEMA_KEYS}
-            jsonl_file.write(json.dumps(record) + "\n")
+                record = {k: res[k] for k in TRACK_SCHEMA_KEYS}
+                jsonl_file.write(json.dumps(record) + "\n")
 
-            if write_video:
-                vis = render_annotated_frame(res, prompt)
-                if writer is None:
-                    vh, vw = vis.shape[:2]
-                    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-                    writer = cv2.VideoWriter(str(video_write_path), fourcc, source_fps, (vw, vh))
-                writer.write(vis)
+                if write_video or preview_win is not None:
+                    vis = render_annotated_frame(res, prompt)
+                    if write_video:
+                        if writer is None:
+                            vh, vw = vis.shape[:2]
+                            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                            writer = cv2.VideoWriter(str(video_write_path), fourcc, source_fps, (vw, vh))
+                        writer.write(vis)
+                    if preview_win is not None and not preview_win.show(vis):
+                        break
+    finally:
+        if writer is not None:
+            writer.release()
+        if preview_win is not None:
+            preview_win.close()
 
-    if writer is not None:
-        writer.release()
     if same_video_target and video_write_path.exists():
         os.replace(video_write_path, annotated_path)
 
@@ -325,6 +410,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--fps", type=float, default=30.0, help="Fallback FPS for directory/stream inputs")
     parser.add_argument("--max-frames", type=int, default=None, help="Optional maximum frames to process")
     parser.add_argument("--no-video-out", action="store_true", help="Skip writing annotated.mp4")
+    parser.add_argument("--preview", "--show", action="store_true", help="Display live annotated preview window (press Q or Esc to stop)")
     args = parser.parse_args(argv)
 
     summary = run_pipeline(
@@ -336,6 +422,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         fps=args.fps,
         max_frames=args.max_frames,
         write_video=not args.no_video_out,
+        preview=args.preview,
     )
     print(json.dumps(summary, indent=2))
     return 0
